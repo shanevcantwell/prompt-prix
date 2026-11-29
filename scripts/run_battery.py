@@ -98,8 +98,7 @@ async def main():
         models=selected_models,
         temperature=0.0,  # Deterministic for evals
         max_tokens=args.max_tokens,
-        timeout_seconds=args.timeout,
-        max_concurrent=1  # Serialized execution
+        timeout_seconds=args.timeout
     )
 
     print(f"\n🚀 Running battery ({len(tests)} tests × {len(selected_models)} models = {len(tests) * len(selected_models)} cells)...\n")
