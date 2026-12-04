@@ -1,8 +1,11 @@
 # Grounding trust calibration
 
-**Status:** PROPOSED / UNMINTED / NOT_RUN. This is an experiment and metric design, not a pass/fail authority gate or an assigned `ADR-GND-*` code.  
-**Source provenance:** top-level package `b0cea855bb70a61714978b5b620af9c7df9f2ce1f1c641eb7f39ffa0116f738a`; specific source `inbox/GROUNDING-BATTERY-AND-TRUST-CALIBRATION/ADR-GND-TRUST-TBD-proposed.md` — 4,249 bytes — SHA-256 `2911d148974fd95d0492aa919733bf6f6a3f5204a62a03336899005f3a2648f2`.  
-**Dependency:** linked GND-MEASURE issue must define qualified trace/receipt semantics.  
+**Status:** PROPOSED / UNMINTED / NOT_RUN. This is an experiment and metric design, not a pass/fail authority gate or an assigned `ADR-GND-*` code.
+
+**Source provenance:** top-level package `b0cea855bb70a61714978b5b620af9c7df9f2ce1f1c641eb7f39ffa0116f738a`; specific source `inbox/GROUNDING-BATTERY-AND-TRUST-CALIBRATION/ADR-GND-TRUST-TBD-proposed.md` — 4,249 bytes — SHA-256 `2911d148974fd95d0492aa919733bf6f6a3f5204a62a03336899005f3a2648f2`.
+
+**Dependency:** [GND-MEASURE #167](https://github.com/shanevcantwell/prompt-prix/issues/167) must define qualified trace/receipt semantics.
+
 **Authority:** scores are candidate-relative soft evidence and authorize no action.
 
 ## Question
