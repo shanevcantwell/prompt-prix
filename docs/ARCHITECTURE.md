@@ -45,7 +45,7 @@ Per [ADR-006](adr/ADR-006-adapter-resource-ownership.md), every import in the co
 ┌─────────────────────────────────────────────────────────────────┐
 │                       ADAPTER LAYER                             │
 │                                                                 │
-│  LMStudioAdapter                                                │
+│  PooledLocalInferenceAdapter (registry name: lmstudio)          │
 │    USES: local-inference-pool (ServerPool, ConcurrentDispatcher)│
 │    TRANSPORT: httpx                                             │
 │                                                                 │
@@ -69,7 +69,7 @@ Per [ADR-006](adr/ADR-006-adapter-resource-ownership.md), every import in the co
 | **MCP Primitives** | `adapters.base.HostAdapter` (protocol), `mcp.registry` | Concrete adapter classes, ServerPool |
 | **Adapters** | httpx, internal utilities | Nothing from orchestration or MCP |
 
-> **THE RULE:** ServerPool and ConcurrentDispatcher live in the [`local-inference-pool`](https://github.com/shanevcantwell/local-inference-pool) package (v0.1.0). Only `adapters/lmstudio.py` imports them. No file outside the adapter layer may reference them.
+> **Resource ownership:** The [pooled local adapter](../prompt_prix/adapters/pooled_local.py) is the production boundary for `ServerPool` and `ConcurrentDispatcher`. Gradio and the CLI orchestrate batteries through shared runners; neither the runners nor their consumers inspect pool internals to report progress.
 
 ## Entry Points
 
@@ -81,20 +81,20 @@ All entry points bootstrap with `register_default_adapter()` and consume `mcp/to
 | `prompt-prix-cli` | `cli.py` | Agents / scripts | CLI (structured JSON output) |
 | `prompt-prix-mcp` | `mcp/server.py` | Agents | MCP stdio (JSON-RPC) |
 
-The **CLI** is the primary agent interface for battery-level operations. Agents call it via `run_command` — one invocation runs N tests × M models and produces a results JSON file. Progress streams to stderr.
+The **CLI** is the primary agent interface for battery-level operations. One invocation runs the test matrix and writes JSON to stdout or a file. Progress streams to stderr. See [Battery CLI](README.md#battery-cli) for the two report shapes.
 
 `server.py` registers 9 tools with FastMCP via `add_tool()` for iteration-level primitives (e.g., `react_step()`). Agents that need per-step control launch `prompt-prix-mcp` as a subprocess.
 
 ## Agentic Consumption
 
-[LAS](https://github.com/shanevcantwell/langgraph-agentic-scaffold) launches `prompt-prix-mcp` as a subprocess and calls tools via JSON-RPC:
+In the [LAS](https://github.com/shanevcantwell/langgraph-agentic-scaffold) stdio integration, Prix provides per-step primitives rather than owning a specialist loop:
 
-- **ReAct execution**: LAS calls `react_step(mock_tools=None)` in tool-forwarding mode for every specialist tool call. Parsed tool calls are returned as `pending_tool_calls` — LAS dispatches them against real containerized services, builds trace entries, and feeds them back.
+- **ReAct execution**: In tool-forwarding mode LAS passes `mock_tools=None` to `react_step`. Prix returns `pending_tool_calls` for ordinary tool calls; LAS owns real service dispatch, builds trace entries with observations, and supplies them on the next step.
 - **Response evaluation**: `judge()` and `calculate_drift()` evaluate whether specialist responses meet criteria.
 - **Model audition**: `complete()` + `judge()` across multiple models to select the best specialist for a task.
 - **Adapter auto-registration**: The MCP server reads environment variables at startup and registers all configured adapters (LM Studio, Together AI, HuggingFace). When multiple are configured, a CompositeAdapter routes by model_id.
 
-See [MCP_TOOLS.md](MCP_TOOLS.md) for complete tool reference with schemas and timeout guidance.
+See [MCP_TOOLS.md](MCP_TOOLS.md) for function result shapes, the tested SDK import limitation and timeout guidance.
 
 ## Directory Structure
 
@@ -141,7 +141,8 @@ prompt_prix/
 ├── adapters/
 │   ├── base.py          # HostAdapter protocol
 │   ├── schema.py        # InferenceTask and shared adapter types
-│   ├── lmstudio.py      # LMStudioAdapter (uses local-inference-pool)
+│   ├── pooled_local.py  # Local admission, routing and streaming transport
+│   ├── lmstudio.py      # LMStudioAdapter compatibility wrapper
 │   ├── together.py      # TogetherAdapter (Together AI cloud API)
 │   ├── huggingface.py   # HuggingFaceAdapter (HuggingFace Inference API)
 │   └── composite.py     # CompositeAdapter (routes model_id → child adapter)
@@ -165,7 +166,7 @@ class HostAdapter(Protocol):
 
 | Adapter | Backend | Transport | Resource Model |
 |---------|---------|-----------|----------------|
-| `LMStudioAdapter` | LM Studio / any OpenAI-compatible server | httpx | Multi-GPU dispatch via [local-inference-pool](https://github.com/shanevcantwell/local-inference-pool) (ServerPool, ConcurrentDispatcher) |
+| `PooledLocalInferenceAdapter` | Configured OpenAI-compatible local servers | httpx | Per-server slots and a model-drain guard via [local-inference-pool](https://github.com/shanevcantwell/local-inference-pool); `LMStudioAdapter` is a compatibility wrapper |
 | `TogetherAdapter` | Together AI cloud | httpx | API key, model list |
 | `HuggingFaceAdapter` | HuggingFace Inference API | huggingface_hub | HF token, model list |
 | `CompositeAdapter` | Routes to child adapters | — | Wraps multiple adapters, routes by model_id |
@@ -174,49 +175,31 @@ Each adapter encapsulates its internals — orchestration never sees backend-spe
 
 ### local-inference-pool
 
-[`local-inference-pool`](https://github.com/shanevcantwell/local-inference-pool) (v0.1.0) provides multi-GPU dispatch for local inference servers:
-
-- **ServerPool**: Manages server URLs, tracks which model is loaded on each server, enforces the model-drain guard (one model at a time per server to prevent VRAM swap)
-- **ConcurrentDispatcher**: Async queue that submits inference tasks to the pool, acquires/releases server slots, handles cancellation cleanup
-
-Extracted from prompt-prix into a sibling repo to be shared by both prompt-prix and LAS. Pinned at v0.1.0 in `pyproject.toml`. Only `adapters/lmstudio.py` imports it.
+The dependency version comes from [pyproject.toml](../pyproject.toml). The pool tracks advertised models and active request slots; it does not route a different model to a server while the current model has an active request there. The dispatcher assigns eligible slots and handles cancelled waiters. The adapter releases its acquired slot in `finally`. Slot counts describe client-side admission, not GPU utilization.
 
 ## Timeout Contract
 
-A single MCP tool call (e.g. `complete`) passes through three layers, each with different timeout semantics:
+### Current behavior: submission is not admission
 
-```
-MCP Client (LAS)          prompt-prix              LM Studio
-────────────────          ───────────              ─────────
-client timeout_ms    →    no MCP-layer timeout  →  httpx timeout
-(client controls)         (FastMCP has none)       (= task.timeout_seconds)
-```
+For a single-run battery without a judge, [BatteryRunner](../prompt_prix/battery.py) warms one model, schedules all its tests, and marks each one `RUNNING` before calling dispatch. The pooled adapter still needs a slot. In pinned pool v0.6.0, [`submit(model_id)`](https://github.com/shanevcantwell/local-inference-pool/blob/v0.6.0/local_inference_pool/dispatcher.py#L54-L103) starts a **60-second wait per submission** by default. These timers start nearly together. This is neither an unbounded wait nor a deadline on the whole battery. The 300-second wait described in [ADR-008](adr/ADR-008-judge-scheduling.md) is a historical observation, not the current pool default.
 
-| Layer | Timeout | Default | Scope |
-|-------|---------|---------|-------|
-| **MCP transport** | None | — | FastMCP imposes no timeout. The client (LAS) must set its own `timeout_ms` on the MCP call. |
-| **Dispatcher queue** | **Unbounded** | — | `ConcurrentDispatcher.submit()` awaits a server slot with no timeout. If all servers are busy, the call blocks until one frees up. This is intentional: queue wait is excluded from latency measurement. |
-| **HTTP inference** | `task.timeout_seconds` | 300s (`complete`), 60s (`InferenceTask` default) | Applied to the httpx client. Covers connection + streaming from LM Studio. |
+| Clock | Owner | Scope |
+|---|---|---|
+| Caller deadline, if set | MCP client or invoking process | End-to-end wall time; independent of the clocks below. |
+| Slot acquisition | Local adapter / dispatcher | Wait for eligible capacity **before** the HTTP request. Expiry is an infrastructure error, not a model answer. |
+| Inference I/O | Adapter transport | After acquisition, `task.timeout_seconds` configures HTTPX I/O timeouts. It is not a total generation or batch wall-clock limit. |
+
+[Gradio's Battery handler](../prompt_prix/tabs/battery/handlers.py) passes **Timeout** to the runner and **Parallel Slots** to adapter registration. The [CLI](../prompt_prix/cli.py) also passes `--timeout` to inference. Neither timeout control changes the slot wait. Increasing slots changes concurrency, not the timeout contract.
 
 ### Implications for MCP clients
 
-**Single primitive call** (`complete`, `judge`, `react_step`): Wall-clock time = queue wait + inference. With idle servers, queue wait is near-zero and 300s covers even large generations. With busy servers (battery running on the same adapter), queue wait could be minutes — the call blocks in the dispatcher until a slot opens.
+**Single primitive call** (`complete`, `judge`, `react_step`): Wall time includes admission wait and inference. A client deadline can expire in either stage; a longer client budget does not extend the dispatcher's acquisition timeout.
 
-**`react_step` in a loop**: Each step is one MCP call. Total wall-clock for an N-step react loop = N × (queue wait + inference). The MCP client controls the loop and can bail out at any point.
-
-**Battery orchestration** (future `run_battery` tool): Would dispatch the entire test matrix internally. Could run 5-30 minutes. A single MCP tool call sitting open that long is architecturally awkward. Options when this becomes needed:
-1. **Progress notifications** via MCP notifications (MCP protocol supports `notifications/progress`)
-2. **Async pattern**: `start_battery` returns a run ID, `poll_battery` checks status
-3. **Keep it out of MCP**: Battery is an orchestration concern — run via Gradio UI or a script, not as an MCP tool
+**`react_step` in a loop**: Each step makes a new inference request with its own clocks. The caller controls the loop, including time spent executing any forwarded tool calls.
 
 ### What happens on MCP connection drop
 
-If the MCP client times out or disconnects while a tool call is in-flight:
-- The stdio pipe closes
-- FastMCP's event loop exits
-- Any in-flight `await` (dispatcher queue or httpx stream) raises `CancelledError`
-- `ConcurrentDispatcher.submit()` handles cancellation: if a server was already acquired, it's released back to the pool
-- No orphaned state — the adapter cleans up
+A client timeout is not proof that cancellation reached the server or remote generation stopped. If cancellation reaches `submit()` before it returns a URL, the dispatcher handles cleanup, including a concurrent slot grant. After return, the adapter owes one discharge. On a connection or I/O timeout the current adapter calls `report_server_error()` and then `release_server()` in `finally`; the pinned pool already discharges a slot on the first call. With two active requests this can undercount the remaining one ([Prix #180](https://github.com/shanevcantwell/prompt-prix/issues/180), [LIP #2](https://github.com/shanevcantwell/local-inference-pool/issues/2)). A closed UI is not evidence of correct slot accounting.
 
 ### Setting client-side timeout
 
@@ -225,7 +208,7 @@ For LAS or other MCP clients, recommended `timeout_ms`:
 | Tool | Recommended | Rationale |
 |------|-------------|-----------|
 | `list_models` | 30s | Network round-trip to each server |
-| `complete` | 600s | 300s inference + up to 300s queue wait |
+| `complete` | 600s | Outer client budget, not an admission guarantee |
 | `react_step` | 600s | Same as `complete` (one inference call) |
 | `judge` | 600s | Same as `complete` (uses LLM inference internally) |
 | `calculate_drift` | 10s | Near-instant embedding cosine distance |
@@ -260,7 +243,7 @@ The react loop:
 1. Calls `react_step()` MCP primitive (stateless — takes trace in, returns one step out)
 2. Accumulates `ReActIteration` objects in the trace
 3. Checks for stagnation via `detect_cycle_with_pattern()` after each step
-4. Completes when the model responds with text only (no tool calls)
+4. Completes on text only (no tool calls) or an intercepted `DONE` call
 5. Raises `ReactLoopIncomplete` on cycle detection or `max_iterations` exhaustion
 
 `react_step()` supports two dispatch modes:
@@ -275,7 +258,7 @@ The react loop:
 
 ## Consistency Testing
 
-`ConsistencyRunner` runs each (test, model) cell N times with different random seeds to identify models that produce inconsistent results.
+`ConsistencyRunner` repeats each (test, model) cell N times to identify inconsistent results. It generates seeds for the repeats; only single-shot dispatch passes them to inference.
 
 | Status | Symbol | Meaning |
 |--------|--------|---------|

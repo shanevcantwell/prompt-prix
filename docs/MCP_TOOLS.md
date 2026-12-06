@@ -2,13 +2,15 @@
 
 **Audience:** Consumers of the prompt-prix MCP server — primarily LAS (ADR-CORE-064, ADR-CORE-066).
 
-prompt-prix exposes 9 stateless tools over MCP stdio transport via JSON-RPC. The same tools power the Gradio UI internally — agents get the same capabilities the human operator sees.
+The [stdio server source](../prompt_prix/mcp/server.py) registers nine stateless functions. Results below describe **application values**, not MCP `CallToolResult` envelopes. The UI and CLI call functions in-process. For a test matrix use the [battery CLI](README.md#battery-cli); neither battery submission nor a resident ReAct loop is registered here.
 
 ## Running the Server
 
 ```bash
 prompt-prix-mcp
 ```
+
+**Compatibility check:** In a tested Prix 0.4.5 environment with MCP SDK 2.2.0 (allowed by [`mcp>=1.20.0`](../pyproject.toml)), `from mcp.server import FastMCP` failed before registration. The ReAct probe exercised the Python function, not stdio. This does not establish which SDK is installed in a deployment or what it returns on the wire. Verify startup, `tools/list` and `tools/call` against the target installation.
 
 ### Client Configuration
 
@@ -32,9 +34,9 @@ prompt_prix:
 ### Adapter Registration
 
 On startup, the server auto-registers adapters based on environment:
-- LM Studio servers configured → `LMStudioAdapter`
+- Local servers configured → `PooledLocalInferenceAdapter` (registry name `lmstudio`)
 - `TOGETHER_API_KEY` set → `TogetherAdapter`
-- `HF_TOKEN` set → `HuggingFaceAdapter`
+- `HF_TOKEN` set without configured local servers → `HuggingFaceAdapter`
 
 Multiple adapters compose automatically via `CompositeAdapter` — model IDs route to the correct backend transparently.
 
@@ -42,19 +44,9 @@ Multiple adapters compose automatically via `CompositeAdapter` — model IDs rou
 
 ## Timeout Contract
 
-| Tool | Default | Rationale |
-|------|---------|-----------|
-| `list_models` | 30s | HTTP manifest fetch from each server |
-| `complete` | 300s | Full inference, varies by model size and prompt length |
-| `react_step` | 300s | One LLM call + mock dispatch or tool-forwarding (no real tool execution) |
-| `judge` | 60s | Short prompt, short response — judges are fast |
-| `calculate_drift` | 10s | Embedding cosine distance, ~50ms typical |
-| `analyze_variants` | 10s | Pairwise embedding distances |
-| `generate_variants` | 60s | LLM generation of prompt rephrasings |
-| `analyze_trajectory` | 10s | Sentence-level embedding + kinematics |
-| `compare_trajectories` | 10s | DTW + correlation on two trajectories |
+`timeout_seconds` defaults to **300 s** for `complete` and `react_step`, **60 s** for `judge` and `generate_variants`. On the pooled local adapter this sets HTTPX I/O timeouts **after** a slot is acquired, not an end-to-end deadline. `list_models` and the four embedding-based tools have no `timeout_seconds` argument.
 
-LAS callers should set timeouts at least as generous as these defaults. The 600s timeout in ADR-CORE-064's tool table accounts for cold model loads — with warmup pings (see below), 300s is sufficient.
+The local pool (pinned v0.6.0) waits up to **60 s per submission** for an eligible slot. A longer inference timeout or MCP client deadline does not extend that wait. Set a separate caller deadline for the whole call; its expiry alone does not prove the slot was released or generation stopped. See [Timeout Contract](ARCHITECTURE.md#timeout-contract) for ownership and client budget recommendations.
 
 ---
 
@@ -107,14 +99,11 @@ Single completion. The adapter handles server selection, slot management, and JI
 | `response_format` | `dict` | `None` | Structured output schema (e.g., `{"type": "json_schema", "json_schema": {...}}`). Passed through to the adapter — prompt-prix does not interpret it. |
 | `api_key` | `str` | `None` | Per-request auth token. Overrides adapter-level credential (env var or constructor). |
 
-**Returns:** `str` — the complete response text. If the model made tool calls, they are embedded in the stream as `__TOOL_CALLS__:` sentinels — `complete()` does not parse these, it returns only the text content. For tool-use workflows, use `react_step()` which handles tool call parsing, mock dispatch, and trace accumulation.
+**Returns:** `str` — the joined stream, including any `__TOOL_CALLS__:` sentinels. `complete()` neither dispatches calls nor validates the returned string against `response_format`. For tool-use workflows, `react_step()` parses calls and the caller accumulates the trace.
 
 The adapter also emits a `__LATENCY_MS__:` sentinel; `complete()` strips it. Use `complete_stream()` if you need both chunks and latency.
 
-**Errors:**
-- `RuntimeError` — no adapter registered or no server available
-- `httpx.TimeoutException` — request exceeded `timeout_seconds`
-- `httpx.HTTPStatusError` — server returned 4xx/5xx
+**Errors:** Direct calls raise if no adapter is registered or inference fails. The local adapter reports slot-acquisition and transport errors; it wraps HTTP status failures and HTTPX I/O timeouts in `LocalInferenceError`. Do not assume a particular HTTP exception or MCP error envelope.
 
 **Warmup pattern:** The first request to a cold model carries 30-45s of JIT load time. Send a throwaway completion before timed work:
 
@@ -142,7 +131,7 @@ This tool originated from LAS's `ReActMixin` (ADR-CORE-055). prompt-prix package
 | `system_prompt` | `str` | *required* | System message |
 | `initial_message` | `str` | *required* | User's goal/task |
 | `trace` | `list[ReActIteration]` | *required* | Previous iterations — the canonical record |
-| `mock_tools` | `dict[str, dict[str, str]] \| None` | *required* | Mock tool responses (see resolution order below), or `None` for tool-forwarding mode |
+| `mock_tools` | `dict[str, dict[str, str]] \| None` | *required* | Pass `None` (JSON `null`) for forwarding; omission is not equivalent. Any dictionary, including `{}`, selects mock dispatch. |
 | `tools` | `list[dict]` | *required* | OpenAI tool definitions |
 | `call_counter` | `int` | `0` | Running counter for unique tool call IDs |
 | `temperature` | `float` | `0.0` | 0.0 for deterministic eval |
@@ -151,7 +140,18 @@ This tool originated from LAS's `ReActMixin` (ADR-CORE-055). prompt-prix package
 | `response_format` | `dict` | `None` | Structured output schema. Passed through to the adapter. |
 | `api_key` | `str` | `None` | Per-request auth token. Overrides adapter-level credential. |
 
-**Returns:**
+#### ReAct step results
+
+[`react_step`](../prompt_prix/mcp/tools/react_step.py) constructs a plain `dict` with `completed`, `final_response`, `new_iterations`, `call_counter` and `latency_ms` on every successful return. Carry the counter to the next call. Check the branch before reading optional keys:
+
+| Branch | What the caller receives |
+|--------|--------------------------|
+| Text only (no parsed tool calls) | `completed=true`, text in `final_response`, both `new_iterations` and `pending_tool_calls` empty. |
+| `DONE` in either mode | `completed=true`, both lists empty, plus `done_args` and `done_trace_entry`. `DONE` wins over other calls in the same step. |
+| Mock tool calls | `completed=false`, `final_response=null`, populated `new_iterations` (Python `ReActIteration` objects); **no** `pending_tool_calls` key. |
+| Forwarded tool calls | `completed=false`, `final_response=null`, `new_iterations=[]`, `pending_tool_calls` with `{id, name, args}`, plus `thought` (string or null). No tool ran. |
+
+Mock result (shown as JSON):
 ```json
 {
   "completed": false,
@@ -171,23 +171,11 @@ This tool originated from LAS's `ReActMixin` (ADR-CORE-055). prompt-prix package
 }
 ```
 
-| Field | Type | Notes |
-|-------|------|-------|
-| `completed` | `bool` | `true` when model responds with text only (no tool calls), or when model calls DONE |
-| `final_response` | `str \| null` | Text response when `completed=true`. For DONE calls: `done_args["response"]` if present, else model text. |
-| `new_iterations` | `list[ReActIteration]` | Tool calls made and their mock observations (empty in forwarding mode) |
-| `pending_tool_calls` | `list[dict]` | Parsed but undispatched tool calls (forwarding mode only; empty otherwise) |
-| `done_args` | `dict \| undefined` | Present only when completed via DONE tool call. The full structured arguments passed to DONE. |
-| `done_trace_entry` | `dict \| undefined` | Present only when completed via DONE. Contains `tool_call` (id, name, args) and `thought` for trace display. |
-| `thought` | `str \| null` | Model's reasoning text before tool calls (forwarding mode only) |
-| `call_counter` | `int` | Pass this back in the next call for unique IDs |
-| `latency_ms` | `float` | Inference time for this step |
-
 **Caller loop pattern (mock dispatch):**
 ```python
 trace = []
 counter = 0
-while not completed and len(trace) < max_iterations:
+for _ in range(max_iterations):
     result = await react_step(model_id, system_prompt, goal, trace, mock_tools, tools, counter)
     if result["completed"]:
         final_answer = result["final_response"]
@@ -202,7 +190,7 @@ while not completed and len(trace) < max_iterations:
 3. `_default` fallback — catch-all for that tool name
 4. Error message — no matching mock found
 
-This makes eval deterministic: same mocks → same observations → differences are purely in model decisions.
+The same parsed name, arguments and mock mapping give the same observation. No external service runs.
 
 **DONE interception:**
 
@@ -224,11 +212,11 @@ When the model calls a tool named `DONE`, `react_step` intercepts it before forw
 }
 ```
 
-`done_trace_entry` provides the tool call shape consumers need to append to their trace for display. `final_response` is extracted from `done_args["response"]` if present, otherwise falls back to the model's text content. If the model calls both regular tools and DONE in one step, DONE takes priority.
+`done_trace_entry` is for display, not a complete input trace entry: it lacks `iteration`, `observation` and `success`. `final_response` takes `done_args["response"]` as supplied (not checked to be a string), or the model text if that key is absent.
 
 **Tool-forwarding mode (`mock_tools=None`):**
 
-When the caller passes `None` instead of a mock dict, `react_step` returns parsed tool calls without dispatching them. The caller executes the tools against real services and feeds observations back via `trace` on the next call.
+LAS, not Prix, owns real tool connections and execution. Before dispatch, check each pending name and its arguments against the tools the caller permits. Prix does not check name membership or validate arguments against the supplied tool schemas. Malformed or non-object arguments become `{}` in forwarding mode; in mock mode they produce an unsuccessful iteration.
 
 Return shape when model produces tool calls:
 ```json
@@ -261,40 +249,18 @@ for _ in range(max_iterations):
         break
     call_counter = result["call_counter"]
     for pending in result["pending_tool_calls"]:
-        observation = await dispatch_to_real_service(pending["name"], pending["args"])
+        # Caller-provided: validate the name and args, execute, record the outcome.
+        observation, success = await checked_dispatch(pending["name"], pending["args"])
         trace.append(ReActIteration(
-            iteration=len(trace),
+            iteration=len(trace) + 1,
             tool_call=ToolCall(**pending),
             observation=observation,
-            success=not observation.startswith("Error:"),
+            success=success,
             thought=result.get("thought"),
         ))
 ```
 
-This is the gating mechanism for LAS Phase 5 (ReActMixin deprecation). The caller holds MCP connections to real services; prompt-prix doesn't and shouldn't. Garbled tool arguments are returned with `args={}` rather than raising — the caller decides how to handle parse failures.
-
-**Trace schema (shared with LAS):**
-
-```python
-class ToolCall(BaseModel):
-    id: str
-    name: str
-    args: dict[str, Any] = {}
-
-class ReActIteration(BaseModel):
-    iteration: int
-    tool_call: ToolCall
-    observation: str       # Mock tool response or error
-    success: bool          # True if tool call parsed and matched a mock
-    thought: str | None    # Model's reasoning text before tool call
-    latency_ms: float = 0.0
-```
-
-Messages are rebuilt from trace on every call (`build_react_messages()`). The trace is the canonical record; messages are ephemeral (ADR-CORE-055).
-
-**LAS Facilitator integration (ADR-CORE-064, Mode 2):**
-
-The Facilitator owns context engineering that `react_step()` doesn't know about — error enrichment, path prefixes, prior trace history. The Facilitator assembles the `system_prompt` and `mock_tools` with these enrichments, then calls `react_step()`. This means eval tests the full context pipeline, not just raw model capability.
+**Validation boundary:** Messages are rebuilt from the input [trace models](../prompt_prix/react/schemas.py). Each iteration requires an integer `iteration`, a `tool_call` (string `id` and `name`, object `args` defaulting to `{}`), a string `observation` and a boolean `success`; `thought` defaults to `None`, `latency_ms` to `0.0`. A pending call alone is not an iteration. The function does not check ID uniqueness, counter consistency or the result against a declared output model. On stdio, handle MCP errors before decoding the application value and validate the branch and field types your loop relies on.
 
 ---
 
@@ -577,16 +543,7 @@ for model in models:
 
 ### Facilitator-driven ReAct eval (ADR-CORE-064, Mode 2)
 
-```python
-trace, counter = [], 0
-while len(trace) < max_iterations:
-    result = await react_step(model_id, system_prompt, goal, trace, mock_tools, tools, counter)
-    if result["completed"]:
-        break
-    trace.extend(result["new_iterations"])
-    counter = result["call_counter"]
-    # Facilitator can apply context curation here before next step
-```
+Use the [ReAct caller loop](#react-step-results) for the selected mode. Only the mock branch supplies observations; for real tools LAS must supply them.
 
 ### Prompt optimization
 
