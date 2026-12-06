@@ -27,10 +27,10 @@ Run test suites across models in a grid. Load a benchmark file, select models, a
 - **Semantic validation**: Detects empty responses, refusals, missing tool calls, verdict mismatches
 - **LLM-as-judge**: Select a judge model to evaluate responses against `pass_criteria`
 - **Embedding drift**: Set a drift threshold to compare responses against `expected_response` exemplars via cosine distance
-- **ReAct loop evaluation**: Tests with `mode: "react"` execute multi-step tool-use loops with mock tools, cycle detection, and full trace recording
-- **Consistency mode**: Run each test N times with different seeds — grid shows pass rates (e.g., `6/10`) and distinguishes infrastructure errors from semantic failures
+- **ReAct loop evaluation**: Tests with `mode: "react"` run with mock tools and cycle detection. The runner accumulates a trace; the JSON report does not contain it.
+- **Consistency mode**: Repeat each cell N times. The runner generates seeds for repeats; only single-shot dispatch forwards them. The grid shows pass rates (e.g., `6/10`).
 - **Cell detail**: Click any grid cell for the full response, latency, drift score, and judge result
-- **Export**: Markdown, JSON, or CSV reports
+- **Export**: JSON or CSV results, or a PNG of the grid
 
 ### Grid Symbols
 
@@ -51,26 +51,58 @@ Test files can be JSON, JSONL, or Promptfoo YAML:
   "prompts": [
     {
       "id": "categorize_files",
-      "user": "Organize these files by content",
-      "system": "You are a file organizer.",
+      "user": "Read ./1.txt and suggest a category for it.",
+      "system": "Categorize files by their contents.",
       "mode": "react",
-      "tools": [{"type": "function", "function": {"name": "read_file", "description": "...", "parameters": {...}}}],
-      "mock_tools": {"read_file": {"./1.txt": "Content about animals"}, "move_file": {"_default": "File moved"}},
+      "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}],
+      "mock_tools": {"read_file": {"./1.txt": "Content about animals"}},
       "max_iterations": 20,
-      "expected_response": "Files organized into category folders",
-      "pass_criteria": "Model must call move_file for each input file"
+      "expected_response": "Suggested category: animals",
+      "pass_criteria": "The final answer recommends the animals category"
     }
   ]
 }
 ```
 
-Key fields: `id` and `user` are required. Optional: `system`, `messages` (pre-defined multi-turn history), `tools`, `tool_choice`, `response_format` (structured output schema), `mode` (`"react"` for multi-step), `mock_tools`, `max_iterations`, `expected_response` (drift exemplar), `pass_criteria` / `fail_criteria` (judge input).
+[BenchmarkCase](../prompt_prix/benchmarks/base.py) requires nonblank `id` and `user`. Optional fields include `system`, `messages` (single-shot history), `tools`, `tool_choice`, `response_format`, `mode` (`"react"` for multi-step), `mock_tools`, `max_iterations`, `expected_response` (drift exemplar), and `pass_criteria` / `fail_criteria` (judge input). Loading the fixture checks field types, not whether a tool definition is valid or a model's arguments conform to it.
 
 ---
 
+## Battery CLI
+
+Use the CLI for a whole matrix; there is no battery MCP tool. From the repository root, set `MODEL_ID` to an ID returned by discovery:
+
+```bash
+prompt-prix-cli models --json
+prompt-prix-cli run-battery --tests examples/tool_competence_tests.json --models "$MODEL_ID"
+```
+
+`--tests` takes a fixture path and `--models` a comma-separated list of IDs. Optional flags: `--runs` (default `1`), `--drift-threshold` (`0.0`, disabled), `--judge-model ID`, `--max-tokens` (`2048`), `--timeout` (inference I/O on the local adapter, `300` seconds), and `-o` / `--output PATH`. Put global `-v` / `--verbose` **before** the subcommand. Battery output is JSON by default: stdout or the output file, with progress on stderr. `--json` belongs to `models`; `--output-format` is not a battery flag.
+
+The [CLI exporters](../prompt_prix/cli.py) build dictionaries, not versioned output schemas. `tests` and `models` contain IDs. **Single run** (`--runs 1`, the default), shown with a slot-acquisition error:
+
+```json
+{"tests":["t"],"models":["m"],"results":[
+  {"test_id":"t","model_id":"m","status":"error","response":"","latency_ms":null,"judge_latency_ms":null,"error":"Timed out waiting for server slot for m","failure_reason":null}
+]}
+```
+
+**Repeated run** (`--runs 2` here): `runs_total` and each `total` are the requested repeats per cell. Inspect the individual `results`, not just the aggregate status.
+
+```json
+{"tests":["t"],"models":["m"],"runs_total":2,"aggregates":[
+  {"test_id":"t","model_id":"m","status":"inconsistent","passes":1,"total":2,"avg_latency_ms":5.0,"results":[
+    {"status":"completed","response":"OK","latency_ms":5.0,"error":null,"failure_reason":null},
+    {"status":"error","response":"","latency_ms":null,"error":"Timed out waiting for server slot for m","failure_reason":null}
+  ]}
+]}
+```
+
+**Exit 0 means the report was written, not that the tests passed.** A `semantic_failure` has a `failure_reason`; an infrastructure `error` can have no answer and `null` latency (not zero ms). Bad flags exit 2; a missing test file or unavailable requested model exits 1. Neither report includes the fixture prompts, seeds, structured ReAct traces, drift scores or judge verdict objects. Repeats also omit judge latency and run indices: result order does not identify the seed. Keep the fixture and settings separately; these reports are not replay inputs.
+
 ## MCP Tools
 
-prompt-prix exposes its capabilities as stateless MCP primitives. The UI uses these same tools internally — agents and scripts can call them directly.
+The examples below call the Python functions in-process. For stdio availability and the distinction between function results and MCP envelopes, see the [MCP reference](MCP_TOOLS.md#running-the-server).
 
 ### `list_models()`
 
@@ -101,39 +133,7 @@ response = await complete(
 
 ### `react_step(model_id, system_prompt, initial_message, trace, mock_tools, tools, ...)`
 
-Execute one ReAct iteration. Stateless: takes the trace in, returns one step out. The caller manages the loop.
-
-**Mock dispatch mode** (`mock_tools={...}`): tool calls are dispatched against mock responses and returned as `new_iterations`.
-
-```python
-result = await react_step(
-    model_id="qwen2.5-7b",
-    system_prompt="You are a file organizer.",
-    initial_message="Organize the files in ./test/",
-    trace=[],  # previous ReActIteration objects
-    mock_tools={"read_file": {"./1.txt": "Animals content"}},
-    tools=[{"type": "function", "function": {"name": "read_file", ...}}],
-)
-# {"completed": False, "new_iterations": [ReActIteration(...)],
-#  "call_counter": 1, "latency_ms": 50.0}
-```
-
-**Tool-forwarding mode** (`mock_tools=None`): tool calls are parsed but not dispatched — returned as `pending_tool_calls` for the caller to execute against real services.
-
-```python
-result = await react_step(
-    model_id="qwen2.5-7b",
-    system_prompt="You are a text analyst.",
-    initial_message="Analyze drift between these passages",
-    trace=[],
-    mock_tools=None,  # signals tool-forwarding mode
-    tools=[{"type": "function", "function": {"name": "calculate_drift", ...}}],
-)
-# {"completed": False, "pending_tool_calls": [{"id": "call_1", "name": "calculate_drift", "args": {...}}],
-#  "thought": "I need to calculate drift.", "call_counter": 1, "latency_ms": 80.0}
-```
-
-When `completed` is `True`, the model has finished and `final_response` contains its text answer. In mock dispatch mode, `new_iterations` contains tool calls and their mock observations — feed them back into `trace`. In tool-forwarding mode, `pending_tool_calls` contains parsed calls for the caller to dispatch and build trace entries from.
+One inference per call; the caller owns the loop. Pass a dictionary for mock observations or **explicitly** pass `mock_tools=None` (JSON `null`) for forwarding. A nonterminal mock step returns `new_iterations`; a forwarding step returns `pending_tool_calls` for LAS to validate, execute and turn into trace entries. A text-only answer or a `DONE` call ends the step with `completed=True`. See [the four return branches and trace inputs](MCP_TOOLS.md#react-step-results).
 
 ### `judge(response, criteria, judge_model, ...)`
 
@@ -257,7 +257,7 @@ for model, response in responses.items():
 
 ## MCP Server
 
-prompt-prix runs as an MCP protocol server over stdio, exposing the same 9 tools listed above via JSON-RPC. Any MCP client (LAS, Claude Desktop, custom agent) can launch it as a subprocess.
+`prompt-prix-mcp` is the stdio entry point for the nine tools registered in source. In the tested Prix 0.4.5 environment, MCP SDK 2.2.0 failed to import `FastMCP` before registration. This is not a verdict on other installations: check startup and `tools/list` with the target SDK before relying on the example below.
 
 ### Running
 
@@ -340,5 +340,5 @@ Multiple adapters can be active simultaneously (LM Studio, Together AI, HuggingF
 | Document | Description |
 |----------|-------------|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System architecture, layer model, and data flow |
-| [MCP_TOOLS.md](MCP_TOOLS.md) | MCP tool API reference (9 tools, schemas, timeouts) |
+| [MCP_TOOLS.md](MCP_TOOLS.md) | Tool inputs, function results and timeout guidance |
 | [adr/](adr/) | Architecture Decision Records |
