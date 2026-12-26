@@ -530,10 +530,6 @@ class ConsistencyRunner:
             result.judge_result = judge_result
 
             if not judge_result["pass"]:
-                # Downgrade from COMPLETED to SEMANTIC_FAILURE
-                agg = self.state.get_aggregate(result.test_id, result.model_id)
-                if agg and result.status == RunStatus.COMPLETED:
-                    agg.passes -= 1  # Undo the pass count
                 result.status = RunStatus.SEMANTIC_FAILURE
                 result.failure_reason = judge_result["reason"]
 
@@ -541,6 +537,11 @@ class ConsistencyRunner:
             result.error = f"Judge failed: {e}"
             result.status = RunStatus.ERROR
         finally:
+            # Inference counted this run before the judge could change its status.
+            agg = self.state.get_aggregate(result.test_id, result.model_id)
+            if agg is not None:
+                agg.passes = sum(r.status == RunStatus.COMPLETED for r in agg.results)
+                agg.errors = sum(r.status == RunStatus.ERROR for r in agg.results)
             self.state.judge_completed += 1
 
     async def _execute_single_run(
